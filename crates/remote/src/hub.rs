@@ -80,6 +80,8 @@ pub struct Remotes {
     portable: Arc<dyn Portable>,
     /// What the devices said they let be done, as last asked (`hub/phone.rs`).
     phones: Arc<AccessBook>,
+    /// The devices having files moved (`hub/phone.rs`).
+    traffic: phone::Traffic,
     cache_dir: PathBuf,
     /// Passwords typed this session, by origin.
     session: Mutex<HashMap<String, String>>,
@@ -146,6 +148,7 @@ impl Remotes {
             transport: config.transport,
             portable: config.portable,
             phones: Arc::default(),
+            traffic: phone::Traffic::default(),
             cache_dir: config.cache_dir,
             session: Mutex::default(),
             key_files: Mutex::default(),
@@ -632,6 +635,7 @@ impl Remotes {
     fn remove_one(&self, url: &RemoteUrl, is_dir: bool) -> RemoteResult<()> {
         let path = url.path.clone();
         if url.scheme.is_mtp() {
+            let _moving = self.traffic.begin(&url.host);
             return self.portable.delete(&url.host, &path);
         }
         if url.scheme.is_ftp() {
@@ -711,6 +715,7 @@ impl Remotes {
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
         if url.scheme.is_mtp() {
+            let _moving = self.traffic.begin(&url.host);
             return self
                 .portable
                 .read(&url.host, &url.path, out, u64::MAX, sink)

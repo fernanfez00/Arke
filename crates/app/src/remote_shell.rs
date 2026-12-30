@@ -2761,7 +2761,206 @@ const PHONES_AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs
 
 /// Reads which phones are connected at startup; see [`phones_changed`] for later.
 pub(crate) fn refresh_phones(remotes: Arc<Remotes>, cx: &mut gpui::App) {
-    read_phones(remotes, &[], cx);
+    read_phones(Arc::clone(&remotes), &[], cx);
+    watch_phone_space(remotes, cx);
+}
+
+/// One storage of a phone, as last read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhoneStorage {
+    pub(crate) name: String,
+    pub(crate) free: u64,
+    /// `None` when the device doesn't say, or says less than is free.
+    pub(crate) total: Option<u64>,
+}
+
+/// What is known of a phone's space.
+#[derive(Default)]
+struct PhoneSpace {
+    storages: Vec<PhoneStorage>,
+    /// Reads that failed in a row.
+    failures: u8,
+    /// Rounds still to let pass before asking again, after a failure.
+    wait: u8,
+    /// A read is under way: no other one is begun, so a phone that doesn't answer never has
+    /// requests piling up on it.
+    reading: bool,
+}
+
+/// By the phone's place. The sidebar draws from this and never asks a device.
+static PHONE_SPACE: parking_lot::Mutex<std::collections::BTreeMap<PathBuf, PhoneSpace>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// How often the phones are asked for their space: often enough to follow a copy, and to find a
+/// phone that was just unlocked.
+const PHONE_SPACE_EVERY: Duration = Duration::from_secs(10);
+
+/// The most rounds let pass after failed reads, so a phone that keeps failing is asked less
+/// often and one that recovers is still found soon.
+const PHONE_SPACE_MAX_WAIT: u8 = 3;
+
+/// The storages of the phone at `path`; empty while unknown.
+pub(crate) fn phone_space(path: &Path) -> Vec<PhoneStorage> {
+    PHONE_SPACE
+        .lock()
+        .get(path)
+        .map(|space| space.storages.clone())
+        .unwrap_or_default()
+}
+
+/// Free and total bytes of all the storages of the phone at `path`; `None` while unknown, or
+/// when a storage doesn't say its size (a sum of some would be wrong).
+pub(crate) fn phone_total_space(path: &Path) -> Option<(u64, u64)> {
+    let storages = phone_space(path);
+    if storages.is_empty() {
+        return None;
+    }
+    storages.iter().try_fold((0u64, 0u64), |(free, total), s| {
+        Some((
+            free.saturating_add(s.free),
+            total.saturating_add(s.total?),
+        ))
+    })
+}
+
+/// Keeps [`PHONE_SPACE`] up to date. Each phone is read by a task of its own, which this never
+/// waits for: one that is slow, locked or stalled holds up neither the others nor the next round.
+fn watch_phone_space(remotes: Arc<Remotes>, cx: &mut gpui::App) {
+    cx.spawn(async move |cx| {
+        loop {
+            let places = phone_places();
+            // A phone that was pulled out is forgotten.
+            PHONE_SPACE
+                .lock()
+                .retain(|path, _| places.iter().any(|place| place.path == *path));
+            for place in places {
+                let Some(top) = remote(&place.path) else {
+                    continue;
+                };
+                // A stalled phone isn't asked, and keeps what was last read.
+                if remotes.phone_stalled(&top) {
+                    continue;
+                }
+                let known = {
+                    let mut all = PHONE_SPACE.lock();
+                    let space = all.entry(place.path.clone()).or_default();
+                    if space.reading {
+                        continue;
+                    }
+                    if space.wait > 0 {
+                        space.wait -= 1;
+                        continue;
+                    }
+                    // Nothing to show from memory yet: asked once the copy is over.
+                    if space.storages.is_empty() && remotes.phone_busy(&top) {
+                        continue;
+                    }
+                    space.reading = true;
+                    space.storages.clone()
+                };
+                let remotes = Arc::clone(&remotes);
+                cx.spawn(async move |cx| {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move { read_phone_space(&remotes, &top, known) })
+                        .await;
+                    if keep_phone_space(&place.path, read) {
+                        cx.update(|cx| cx.refresh_windows());
+                    }
+                })
+                .detach();
+            }
+            cx.background_executor().timer(PHONE_SPACE_EVERY).await;
+        }
+    })
+    .detach();
+}
+
+/// Takes what a read of the phone at `path` answered; whether what is shown changed. A read that
+/// failed, or found nothing (a phone just locked), keeps what was last read until the phone is
+/// unplugged.
+fn keep_phone_space(path: &Path, read: Result<Vec<PhoneStorage>, RemoteError>) -> bool {
+    let mut all = PHONE_SPACE.lock();
+    // Gone while it was read.
+    let Some(space) = all.get_mut(path) else {
+        return false;
+    };
+    space.reading = false;
+    let storages = match read {
+        Ok(storages) => {
+            space.failures = 0;
+            storages
+        }
+        Err(err) => {
+            space.failures = space.failures.saturating_add(1);
+            space.wait = space.failures.saturating_mul(2).saturating_sub(1);
+            space.wait = space.wait.min(PHONE_SPACE_MAX_WAIT);
+            if space.failures == 1 {
+                log::info!("portable device: its space isn't known: {err}");
+            }
+            return false;
+        }
+    };
+    if storages.is_empty() || space.storages == storages {
+        return false;
+    }
+    space.storages = storages;
+    true
+}
+
+/// Asks the phone whose top is `top` for the space of its storages; `known` is what was last
+/// read. While files are being moved the device isn't asked: what is in memory answers, so the
+/// copy isn't held up. A storage that can't say keeps what it last said. A background thread's.
+fn read_phone_space(
+    remotes: &Remotes,
+    top: &RemoteUrl,
+    known: Vec<PhoneStorage>,
+) -> Result<Vec<PhoneStorage>, RemoteError> {
+    let url_of = |name: &str| top.with_path(&format!("/{name}"));
+    if remotes.phone_busy(top) {
+        return Ok(known
+            .into_iter()
+            .map(|last| {
+                let access = remotes.phone_access(&url_of(&last.name));
+                PhoneStorage {
+                    free: access.and_then(|a| a.free).unwrap_or(last.free),
+                    ..last
+                }
+            })
+            .collect());
+    }
+    let mut storages = Vec::new();
+    for entry in remotes.list(&top.with_path("/"))? {
+        let url = url_of(&entry.name);
+        let last = known.iter().find(|s| s.name == *entry.name);
+        // A copy that began since the listing goes first.
+        let access = if remotes.phone_busy(top) {
+            remotes.phone_access(&url)
+        } else {
+            match remotes.ask_phone_access(&url) {
+                Ok(access) => Some(access),
+                Err(err @ RemoteError::DeviceGone) => return Err(err),
+                Err(err) if last.is_none() => {
+                    log::info!("portable device: a storage's space isn't known: {err}");
+                    None
+                }
+                Err(_) => None,
+            }
+        };
+        let Some(free) = access.and_then(|a| a.free).or(last.map(|s| s.free)) else {
+            continue;
+        };
+        let total = access
+            .and_then(|a| a.total)
+            .filter(|&total| total > 0 && total >= free)
+            .or_else(|| last.and_then(|s| s.total).filter(|&total| total >= free));
+        storages.push(PhoneStorage {
+            name: entry.name.to_string(),
+            free,
+            total,
+        });
+    }
+    Ok(storages)
 }
 
 /// Windows says a portable device came or went: reads the phones now and, as that can be too

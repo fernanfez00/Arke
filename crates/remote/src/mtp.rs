@@ -132,6 +132,8 @@ pub struct Access {
     pub moves: bool,
     /// Free bytes in the storage, when the device says.
     pub free: Option<u64>,
+    /// Size of the storage in bytes, when the device says.
+    pub total: Option<u64>,
 }
 
 impl Access {
@@ -142,6 +144,7 @@ impl Access {
         rename: true,
         moves: true,
         free: None,
+        total: None,
     };
 
     /// What the storage's access and the device's commands allow together.
@@ -154,6 +157,7 @@ impl Access {
             rename: writes && commands.set_properties,
             moves: writes && commands.moves,
             free,
+            total: None,
         }
     }
 
@@ -466,6 +470,18 @@ impl AccessBook {
             .insert(storage.to_owned(), access);
     }
 
+    /// Takes `bytes` just written to `path` off what is kept as free in its storage, so what is
+    /// shown follows a copy without asking the device. The next answer of the device replaces it.
+    pub fn wrote(&self, device: &str, path: &str, bytes: u64) {
+        let Some(storage) = storage_of(path) else {
+            return;
+        };
+        let mut known = self.known.lock();
+        if let Some(access) = known.get_mut(device).and_then(|all| all.get_mut(storage)) {
+            access.free = access.free.map(|free| free.saturating_sub(bytes));
+        }
+    }
+
     /// Forgets a device that went away: it may come back read-only.
     pub fn forget(&self, device: &str) {
         self.known.lock().remove(device);
@@ -475,6 +491,22 @@ impl AccessBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_written_comes_off_the_free_space() {
+        let book = AccessBook::default();
+        let access = Access {
+            free: Some(10),
+            total: Some(20),
+            ..Access::ALL
+        };
+        book.set("phone", "Internal", access);
+        book.wrote("phone", "/Internal/a.bin", 4);
+        let free = |book: &AccessBook| book.get("phone", "/Internal").and_then(|a| a.free);
+        assert_eq!(free(&book), Some(6));
+        book.wrote("phone", "/Internal/b.bin", 100);
+        assert_eq!(free(&book), Some(0));
+    }
 
     #[test]
     fn device_keys_are_readable_and_tell_twin_phones_apart() {

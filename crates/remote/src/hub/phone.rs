@@ -15,11 +15,14 @@
 //! - A move between the device's folders is the device's own where it has one; otherwise the
 //!   caller copies by way of the PC ([`Remotes::moves_on_device`]), as it does for every copy.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use arke_core::remote::RemoteUrl;
+use parking_lot::Mutex;
 
 use super::{Remotes, TransferSink};
 use crate::error::{RemoteError, RemoteResult};
@@ -27,7 +30,60 @@ use crate::mtp::{
     Access, AccessBook, NewFile, Object, WriteFailure, child_path, parent_and_name, storage_of,
 };
 
+/// How long after a transfer a device still counts as busy: longer than the gap between two
+/// files of a copy.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// Which devices are having files moved, so that what only informs (their space) leaves them
+/// alone: MTP does one thing at a time, and every question would hold the copy up.
+#[derive(Default)]
+pub(super) struct Traffic {
+    /// By device key: the transfers under way, and when the last one ended.
+    devices: Mutex<HashMap<String, (u32, Option<Instant>)>>,
+}
+
+impl Traffic {
+    /// A transfer with `device` begins; it lasts until what is returned is dropped.
+    pub(super) fn begin<'a>(&'a self, device: &'a str) -> Moving<'a> {
+        self.devices.lock().entry(device.to_owned()).or_default().0 += 1;
+        Moving {
+            traffic: self,
+            device,
+        }
+    }
+
+    fn busy(&self, device: &str) -> bool {
+        self.devices
+            .lock()
+            .get(device)
+            .is_some_and(|&(under_way, ended)| {
+                under_way > 0 || ended.is_some_and(|at| at.elapsed() < SETTLE)
+            })
+    }
+}
+
+/// A transfer under way ([`Traffic::begin`]).
+pub(super) struct Moving<'a> {
+    traffic: &'a Traffic,
+    device: &'a str,
+}
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        if let Some((under_way, ended)) = self.traffic.devices.lock().get_mut(self.device) {
+            *under_way = under_way.saturating_sub(1);
+            *ended = Some(Instant::now());
+        }
+    }
+}
+
 impl Remotes {
+    /// Whether files are being moved to, from or on the device of `url`, or just were. Memory
+    /// only.
+    pub fn phone_busy(&self, url: &RemoteUrl) -> bool {
+        url.scheme.is_mtp() && self.traffic.busy(&url.host)
+    }
+
     /// What the devices said they allow, for the checks that have no hub at hand (a drop).
     pub fn phone_access_book(&self) -> Arc<AccessBook> {
         Arc::clone(&self.phones)
@@ -148,11 +204,15 @@ impl Remotes {
             return Err(RemoteError::ReadOnly);
         }
         let len = file.len;
+        let _moving = self.traffic.begin(&url.host);
         match self
             .portable
             .write(&url.host, &url.path, reader, file, sink)
         {
-            Ok(size) if size == len => Ok(()),
+            Ok(size) if size == len => {
+                self.phones.wrote(&url.host, &url.path, len);
+                Ok(())
+            }
             Ok(size) => {
                 log::warn!("portable device: {len} bytes written, the device holds {size}");
                 Err(self.discard(url, RemoteError::Incomplete))
@@ -201,6 +261,7 @@ impl Remotes {
             return Err(RemoteError::Unsupported);
         }
         let access = self.phone_access_now(from)?;
+        let _moving = self.traffic.begin(&from.host);
         let renames = from_name != to_name;
         if renames && !access.rename {
             return Err(RemoteError::ReadOnly);
